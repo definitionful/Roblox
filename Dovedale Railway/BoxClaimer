@@ -9,14 +9,15 @@ local AllowNoChat = BoxSystem:WaitForChild("AllowNoChatSignalling")
 local ServerType = ReplicatedStorage:WaitForChild("ServerType")
 local PermissionChecker = require(ReplicatedStorage:WaitForChild("PermissionChecker"))
 local XP = Player:WaitForChild("leaderstats"):WaitForChild("XP")
+local FirePrompt = fireproximityprompt
 
 local WaitTimeout = 3
 local StreamTimeout = 5
 local UnseatTimeout = 3
-local ClaimTimeout = 1.5
-local FireInterval = 0.25
+local ClaimTimeout = 2
 local RetryDelay = 1
 local ArrivalRadius = 6
+local ReplicationDelay = 0.25
 
 local Claimer = {}
 
@@ -33,6 +34,7 @@ local Running = false
 local Scheduled = false
 local Dirty = false
 local Notifying = false
+local StartRevision = 0
 local Request
 
 local function InBox()
@@ -48,9 +50,9 @@ local function RefreshPermissions()
 end
 
 local function IsVacant(Record)
-	return not Record.Host.Value
+	return Record.Host.Value == nil
 		and not Record.Locked.Value
-		and not Record.Occupants:FindFirstChildOfClass("ObjectValue")
+		and Record.Occupants:FindFirstChildOfClass("ObjectValue") == nil
 end
 
 local function Notify()
@@ -76,24 +78,27 @@ local function Scan()
 		return 0, nil
 	end
 
-	local Eligible, Preferred, Fallback = 0, 0, 0
-	local PreferredPick, FallbackPick
+	local Eligible = 0
+	local PreferredCount = 0
+	local FallbackCount = 0
+	local PreferredPick
+	local FallbackPick
 
-	for _, Record in Records do
+	for _, Record in pairs(Records) do
 		if Bypass or XP.Value >= Record.MinXP.Value then
 			Eligible += 1
 
 			if IsVacant(Record) then
 				if Priority[Record.Name] then
-					Preferred += 1
+					PreferredCount += 1
 
-					if math.random(Preferred) == 1 then
+					if math.random(PreferredCount) == 1 then
 						PreferredPick = Record
 					end
 				else
-					Fallback += 1
+					FallbackCount += 1
 
-					if math.random(Fallback) == 1 then
+					if math.random(FallbackCount) == 1 then
 						FallbackPick = Record
 					end
 				end
@@ -105,6 +110,8 @@ local function Scan()
 end
 
 local function Unregister(Model)
+	Pending[Model] = nil
+
 	local Record = Records[Model]
 
 	if not Record then
@@ -113,7 +120,7 @@ local function Unregister(Model)
 
 	Records[Model] = nil
 
-	for _, Signal in Record.Signals do
+	for _, Signal in ipairs(Record.Signals) do
 		Signal:Disconnect()
 	end
 end
@@ -123,7 +130,8 @@ local function Register(Model)
 		return
 	end
 
-	Pending[Model] = true
+	local Token = {}
+	Pending[Model] = Token
 
 	task.spawn(function()
 		local Zone = Model:WaitForChild("Zone", WaitTimeout)
@@ -135,33 +143,58 @@ local function Register(Model)
 		local Occupants = Host and Data:WaitForChild("PlayersInBox", WaitTimeout)
 		local Locked = Occupants and Data:WaitForChild("IsLocked", WaitTimeout)
 
-		Pending[Model] = nil
-
-		if Locked and Model.Parent and not Destroyed then
-			Records[Model] = {
-				Name = Model.Name,
-				TpOut = TpOut,
-				Prompt = Prompt,
-				MinXP = MinXP,
-				Host = Host,
-				Occupants = Occupants,
-				Locked = Locked,
-				Signals = {
-					Host.Changed:Connect(Request),
-					Locked.Changed:Connect(Request),
-					Occupants.ChildRemoved:Connect(Request),
-					MinXP.Changed:Connect(function()
-						Notify()
-						Request()
-					end),
-				},
-			}
-
-			Notify()
+		if Pending[Model] ~= Token then
+			return
 		end
 
+		Pending[Model] = nil
+
+		if Model.Parent ~= BoxSystem or Destroyed then
+			return
+		end
+
+		if not Zone or not Data or not MinXP or not TpOut or not Prompt or not Host or not Occupants or not Locked then
+			task.delay(RetryDelay, function()
+				if Model.Parent == BoxSystem and not Records[Model] and not Pending[Model] and not Destroyed then
+					Register(Model)
+				end
+			end)
+			Request()
+			return
+		end
+
+		Records[Model] = {
+			Model = Model,
+			Name = Model.Name,
+			TpOut = TpOut,
+			Prompt = Prompt,
+			MinXP = MinXP,
+			Host = Host,
+			Occupants = Occupants,
+			Locked = Locked,
+			Signals = {
+				Host.Changed:Connect(Request),
+				Locked.Changed:Connect(Request),
+				Occupants.ChildAdded:Connect(Request),
+				Occupants.ChildRemoved:Connect(Request),
+				MinXP.Changed:Connect(function()
+					Notify()
+					Request()
+				end),
+			},
+		}
+
+		Notify()
 		Request()
 	end)
+end
+
+local function IsCurrent(Record)
+	return not Destroyed
+		and Records[Record.Model] == Record
+		and Record.Model.Parent == BoxSystem
+		and Record.TpOut:IsDescendantOf(Workspace)
+		and Record.Prompt:IsDescendantOf(Workspace)
 end
 
 local function Unseat(Humanoid)
@@ -169,7 +202,7 @@ local function Unseat(Humanoid)
 
 	while Active and Humanoid.SeatPart and Humanoid.Health > 0 and os.clock() < Deadline do
 		Humanoid.Sit = false
-		task.wait()
+		task.wait(0.05)
 	end
 
 	return Humanoid.SeatPart == nil
@@ -178,40 +211,92 @@ end
 local function Claim(Record)
 	local Character = Player.Character
 	local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
-	local Root = Humanoid and Humanoid.RootPart
+	local Root = Character and Character:FindFirstChild("HumanoidRootPart")
 
-	if not Root or Humanoid.Health <= 0 or not Unseat(Humanoid) or not Active then
-		return
+	if not Character or not Humanoid or not Root or Humanoid.Health <= 0 then
+		return false
+	end
+
+	if not Unseat(Humanoid) or not Active or not IsCurrent(Record) or not IsVacant(Record) then
+		return false
 	end
 
 	local Target = Record.TpOut
 	local Distance = (Target.Position - Root.Position).Magnitude
 
 	if Distance > ArrivalRadius then
-		if Workspace.StreamingEnabled and Distance > Workspace.StreamingMinRadius then
+		if Workspace.StreamingEnabled then
 			pcall(Player.RequestStreamAroundAsync, Player, Target.Position, StreamTimeout)
 		end
 
 		if not Active
 			or Player.Character ~= Character
 			or Humanoid.Health <= 0
+			or not IsCurrent(Record)
 			or not IsVacant(Record) then
-			return
+			return false
 		end
 
 		Character:PivotTo(Target.CFrame)
 	end
 
+	local ArrivalDeadline = os.clock() + 0.75
+
+	repeat
+		if not Active
+			or Player.Character ~= Character
+			or Humanoid.Health <= 0
+			or not IsCurrent(Record)
+			or not IsVacant(Record) then
+			return false
+		end
+
+		if (Root.Position - Target.Position).Magnitude <= ArrivalRadius then
+			break
+		end
+
+		task.wait(0.05)
+	until os.clock() >= ArrivalDeadline
+
+	if (Root.Position - Target.Position).Magnitude > ArrivalRadius then
+		return false
+	end
+
+	task.wait(ReplicationDelay)
+
+	if not Active
+		or Player.Character ~= Character
+		or Humanoid.Health <= 0
+		or not IsCurrent(Record)
+		or not IsVacant(Record) then
+		return false
+	end
+
+	local Fired = pcall(FirePrompt, Record.Prompt)
+
+	if not Fired then
+		return false
+	end
+
 	local Deadline = os.clock() + ClaimTimeout
 
 	repeat
-		fireproximityprompt(Record.Prompt)
-		task.wait(FireInterval)
-	until not Active
-		or InBox()
-		or os.clock() >= Deadline
-		or Player.Character ~= Character
-		or not IsVacant(Record)
+		if InBox() then
+			return true
+		end
+
+		if not Active
+			or Player.Character ~= Character
+			or Humanoid.Health <= 0
+			or not IsCurrent(Record)
+			or not IsVacant(Record) then
+			return false
+		end
+
+		task.wait(0.1)
+	until os.clock() >= Deadline
+
+	return InBox()
 end
 
 local function Release()
@@ -247,7 +332,9 @@ local function Process()
 		return Release()
 	end
 
-	task.delay(RetryDelay, Request)
+	if Active then
+		task.delay(RetryDelay, Request)
+	end
 end
 
 local function Step()
@@ -260,7 +347,11 @@ local function Step()
 
 	repeat
 		Dirty = false
-		pcall(Process)
+		local Success = pcall(Process)
+
+		if not Success and Active then
+			task.delay(RetryDelay, Request)
+		end
 	until not Dirty
 
 	Running = false
@@ -295,7 +386,7 @@ Connect(BoxSystem.ChildRemoved, function(Model)
 	Request()
 end)
 
-for _, Model in BoxSystem:GetChildren() do
+for _, Model in ipairs(BoxSystem:GetChildren()) do
 	Register(Model)
 end
 
@@ -308,7 +399,7 @@ end
 function Claimer:GetBoxes()
 	local Boxes = {}
 
-	for _, Record in Records do
+	for _, Record in pairs(Records) do
 		table.insert(Boxes, {
 			Name = Record.Name,
 			MinXP = Record.MinXP.Value,
@@ -327,7 +418,7 @@ function Claimer:GetBoxes()
 end
 
 function Claimer:SetPriority(Names)
-	Priority = Names
+	Priority = type(Names) == "table" and Names or {}
 	Request()
 end
 
@@ -337,12 +428,18 @@ function Claimer:Start()
 	end
 
 	Wanted = true
+	StartRevision += 1
+
+	local Revision = StartRevision
 
 	task.spawn(function()
 		RefreshPermissions()
 
-		Active = Wanted and not Destroyed
+		if Revision ~= StartRevision or not Wanted or Destroyed then
+			return
+		end
 
+		Active = true
 		Request()
 	end)
 end
@@ -350,6 +447,7 @@ end
 function Claimer:Stop()
 	Wanted = false
 	Active = false
+	StartRevision += 1
 end
 
 function Claimer:Destroy()
@@ -362,15 +460,17 @@ function Claimer:Destroy()
 	self.Stopped = nil
 	self.Changed = nil
 
-	for _, Connection in Connections do
+	for _, Connection in ipairs(Connections) do
 		Connection:Disconnect()
 	end
 
 	table.clear(Connections)
 
-	for Model in Records do
+	for Model in pairs(Records) do
 		Unregister(Model)
 	end
+
+	table.clear(Pending)
 end
 
 return Claimer
