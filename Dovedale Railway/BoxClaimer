@@ -10,33 +10,41 @@ local ServerType = ReplicatedStorage:WaitForChild("ServerType")
 local PermissionChecker = require(ReplicatedStorage:WaitForChild("PermissionChecker"))
 local XP = Player:WaitForChild("leaderstats"):WaitForChild("XP")
 
+local WaitTimeout = 3
 local StreamTimeout = 5
 local UnseatTimeout = 3
-local ClaimTimeout = 2
-local FireInterval = 0.2
+local ClaimTimeout = 1.5
+local FireInterval = 0.25
 local RetryDelay = 1
 local ArrivalRadius = 6
 
 local Claimer = {}
 
 local Records = {}
+local Pending = {}
+local Priority = {}
 local Connections = {}
 local ChatAllowed = false
+local IsStaff = false
+local Wanted = false
 local Active = false
 local Destroyed = false
 local Running = false
 local Scheduled = false
 local Dirty = false
+local Notifying = false
 local Request
 
 local function InBox()
 	return Player:GetAttribute("Box") ~= nil
 end
 
-local function RefreshChat()
-	local Success, Result = pcall(TextChatService.CanUserChatAsync, TextChatService, Player.UserId)
+local function RefreshPermissions()
+	local ChatSuccess, ChatResult = pcall(TextChatService.CanUserChatAsync, TextChatService, Player.UserId)
+	local StaffSuccess, StaffResult = pcall(PermissionChecker.isStaff, Player)
 
-	ChatAllowed = Success and Result
+	ChatAllowed = ChatSuccess and ChatResult == true
+	IsStaff = StaffSuccess and StaffResult == true
 end
 
 local function IsVacant(Record)
@@ -45,65 +53,55 @@ local function IsVacant(Record)
 		and not Record.Occupants:FindFirstChildOfClass("ObjectValue")
 end
 
+local function Notify()
+	if Notifying or Destroyed then
+		return
+	end
+
+	Notifying = true
+
+	task.defer(function()
+		Notifying = false
+
+		if not Destroyed and Claimer.Changed then
+			Claimer.Changed()
+		end
+	end)
+end
+
 local function Scan()
-	local Bypass = PermissionChecker.isStaff(Player) or ServerType.Value ~= "StandardServer"
+	local Bypass = IsStaff or ServerType.Value ~= "StandardServer"
 
 	if not Bypass and not (AllowNoChat.Value or ChatAllowed) then
 		return 0, nil
 	end
 
-	local Eligible, Vacant, Pick = 0, 0, nil
+	local Eligible, Preferred, Fallback = 0, 0, 0
+	local PreferredPick, FallbackPick
 
 	for _, Record in Records do
 		if Bypass or XP.Value >= Record.MinXP.Value then
 			Eligible += 1
 
 			if IsVacant(Record) then
-				Vacant += 1
+				if Priority[Record.Name] then
+					Preferred += 1
 
-				if math.random(Vacant) == 1 then
-					Pick = Record
+					if math.random(Preferred) == 1 then
+						PreferredPick = Record
+					end
+				else
+					Fallback += 1
+
+					if math.random(Fallback) == 1 then
+						FallbackPick = Record
+					end
 				end
 			end
 		end
 	end
 
-	return Eligible, Pick
-end
-
-local function Register(Model)
-	if Records[Model] or not Model:IsA("Model") or not Model:FindFirstChild("Zone") then
-		return
-	end
-
-	local Data = Model:FindFirstChild("Data")
-	local MinXP = Model:FindFirstChild("MinXP")
-	local TpOut = Model:FindFirstChild("TpOut")
-	local Host = Data and Data:FindFirstChild("BoxHost")
-	local Occupants = Data and Data:FindFirstChild("PlayersInBox")
-	local Locked = Data and Data:FindFirstChild("IsLocked")
-	local Prompt = TpOut and TpOut:FindFirstChildOfClass("ProximityPrompt")
-
-	if not (MinXP and Host and Occupants and Locked and Prompt) then
-		return
-	end
-
-	Records[Model] = {
-		TpOut = TpOut,
-		Prompt = Prompt,
-		MinXP = MinXP,
-		Host = Host,
-		Occupants = Occupants,
-		Locked = Locked,
-		Connections = {
-			Host.Changed:Connect(Request),
-			Locked.Changed:Connect(Request),
-			MinXP.Changed:Connect(Request),
-			Occupants.ChildRemoved:Connect(Request),
-		},
-	}
-
-	Request()
+	return Eligible, PreferredPick or FallbackPick
 end
 
 local function Unregister(Model)
@@ -115,21 +113,55 @@ local function Unregister(Model)
 
 	Records[Model] = nil
 
-	for _, Connection in Record.Connections do
-		Connection:Disconnect()
+	for _, Signal in Record.Signals do
+		Signal:Disconnect()
 	end
 end
 
-local function Clear()
-	for _, Connection in Connections do
-		Connection:Disconnect()
+local function Register(Model)
+	if Records[Model] or Pending[Model] or not Model:IsA("Model") then
+		return
 	end
 
-	table.clear(Connections)
+	Pending[Model] = true
 
-	for Model in Records do
-		Unregister(Model)
-	end
+	task.spawn(function()
+		local Zone = Model:WaitForChild("Zone", WaitTimeout)
+		local Data = Zone and Model:WaitForChild("Data", WaitTimeout)
+		local MinXP = Data and Model:WaitForChild("MinXP", WaitTimeout)
+		local TpOut = MinXP and Model:WaitForChild("TpOut", WaitTimeout)
+		local Prompt = TpOut and TpOut:WaitForChild("ProximityPrompt", WaitTimeout)
+		local Host = Prompt and Data:WaitForChild("BoxHost", WaitTimeout)
+		local Occupants = Host and Data:WaitForChild("PlayersInBox", WaitTimeout)
+		local Locked = Occupants and Data:WaitForChild("IsLocked", WaitTimeout)
+
+		Pending[Model] = nil
+
+		if Locked and Model.Parent and not Destroyed then
+			Records[Model] = {
+				Name = Model.Name,
+				TpOut = TpOut,
+				Prompt = Prompt,
+				MinXP = MinXP,
+				Host = Host,
+				Occupants = Occupants,
+				Locked = Locked,
+				Signals = {
+					Host.Changed:Connect(Request),
+					Locked.Changed:Connect(Request),
+					Occupants.ChildRemoved:Connect(Request),
+					MinXP.Changed:Connect(function()
+						Notify()
+						Request()
+					end),
+				},
+			}
+
+			Notify()
+		end
+
+		Request()
+	end)
 end
 
 local function Unseat(Humanoid)
@@ -191,7 +223,7 @@ local function Release()
 end
 
 local function Process()
-	if not Active then
+	if not Active or next(Pending) then
 		return
 	end
 
@@ -247,55 +279,98 @@ Request = function()
 	end)
 end
 
-local function Attach()
-	Clear()
+local function Connect(Signal, Callback)
+	table.insert(Connections, Signal:Connect(Callback))
+end
 
-	Connections = {
-		XP.Changed:Connect(Request),
-		AllowNoChat.Changed:Connect(Request),
-		ServerType.Changed:Connect(Request),
-		Player:GetAttributeChangedSignal("Box"):Connect(Request),
-		Player.CharacterAdded:Connect(Request),
-		BoxSystem.ChildAdded:Connect(Register),
-		BoxSystem.ChildRemoved:Connect(function(Model)
-			Unregister(Model)
-			Request()
-		end),
-	}
+Connect(XP.Changed, Request)
+Connect(AllowNoChat.Changed, Request)
+Connect(ServerType.Changed, Request)
+Connect(Player:GetAttributeChangedSignal("Box"), Request)
+Connect(Player.CharacterAdded, Request)
+Connect(BoxSystem.ChildAdded, Register)
+Connect(BoxSystem.ChildRemoved, function(Model)
+	Unregister(Model)
+	Notify()
+	Request()
+end)
 
-	for _, Model in BoxSystem:GetChildren() do
-		Register(Model)
+for _, Model in BoxSystem:GetChildren() do
+	Register(Model)
+end
+
+function Claimer:Wait()
+	while next(Pending) do
+		task.wait()
 	end
 end
 
+function Claimer:GetBoxes()
+	local Boxes = {}
+
+	for _, Record in Records do
+		table.insert(Boxes, {
+			Name = Record.Name,
+			MinXP = Record.MinXP.Value,
+		})
+	end
+
+	table.sort(Boxes, function(A, B)
+		if A.MinXP ~= B.MinXP then
+			return A.MinXP < B.MinXP
+		end
+
+		return A.Name < B.Name
+	end)
+
+	return Boxes
+end
+
+function Claimer:SetPriority(Names)
+	Priority = Names
+	Request()
+end
+
 function Claimer:Start()
-	if Destroyed or Active then
+	if Destroyed or Wanted then
 		return
 	end
 
-	Active = true
+	Wanted = true
 
 	task.spawn(function()
-		RefreshChat()
+		RefreshPermissions()
 
-		if not Active then
-			return
-		end
+		Active = Wanted and not Destroyed
 
-		Attach()
-		Step()
+		Request()
 	end)
 end
 
 function Claimer:Stop()
+	Wanted = false
 	Active = false
-	Clear()
 end
 
 function Claimer:Destroy()
+	if Destroyed then
+		return
+	end
+
 	Destroyed = true
 	self:Stop()
 	self.Stopped = nil
+	self.Changed = nil
+
+	for _, Connection in Connections do
+		Connection:Disconnect()
+	end
+
+	table.clear(Connections)
+
+	for Model in Records do
+		Unregister(Model)
+	end
 end
 
 return Claimer
