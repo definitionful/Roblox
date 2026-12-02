@@ -13,8 +13,15 @@ local ThemeManager = loadstring(game:HttpGet(LinoriaRepository .. "addons/ThemeM
 local SaveManager = loadstring(game:HttpGet(LinoriaRepository .. "addons/SaveManager.lua"))()
 
 local Loaded, Claimer = pcall(function()
-	return loadstring(game:HttpGet(ModuleUrl))()
+	local Module = loadstring(game:HttpGet(ModuleUrl))()
+
+	Module:Wait()
+
+	return Module
 end)
+
+local Selected = {}
+local LabelNames = {}
 
 local function Teardown()
 	if Loaded then
@@ -25,6 +32,26 @@ local function Teardown()
 end
 
 Environment.SignallingHub = Teardown
+
+local function Collect()
+	table.clear(LabelNames)
+
+	local Values, Chosen = {}, {}
+
+	if not Loaded then
+		return Values, Chosen
+	end
+
+	for _, Box in Claimer:GetBoxes() do
+		local Label = ("%s (%s XP)"):format(Box.Name, tostring(Box.MinXP))
+
+		table.insert(Values, Label)
+		LabelNames[Label] = Box.Name
+		Chosen[Label] = Selected[Box.Name] or nil
+	end
+
+	return Values, Chosen
+end
 
 local Window = Library:CreateWindow({
 	Title = "Signalling Hub",
@@ -47,11 +74,28 @@ Group:AddToggle("AutoBox", {
 	Tooltip = "Teleports you into a vacant box you are eligible for",
 })
 
+Group:AddDropdown("BoxPriority", {
+	Text = "Priority Boxes",
+	Values = (Collect()),
+	Multi = true,
+	Tooltip = "Selected boxes are claimed first as soon as they become vacant",
+})
+
 local AutoBox = Toggles.AutoBox
+local Priority = Options.BoxPriority
 
 if Loaded then
+	Claimer:SetPriority(Selected)
+
 	Claimer.Stopped = function()
 		AutoBox:SetValue(false)
+	end
+
+	Claimer.Changed = function()
+		local Values, Chosen = Collect()
+
+		Priority:SetValues(Values)
+		Priority:SetValue(Chosen)
 	end
 end
 
@@ -68,6 +112,16 @@ AutoBox:OnChanged(function()
 		Claimer:Start()
 	else
 		Claimer:Stop()
+	end
+end)
+
+Priority:OnChanged(function()
+	for Label, Name in LabelNames do
+		Selected[Name] = Priority.Value[Label] == true
+	end
+
+	if Loaded then
+		Claimer:SetPriority(Selected)
 	end
 end)
 
@@ -98,7 +152,7 @@ end)
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-SaveManager:SetIgnoreIndexes({ "MenuKeybind", "AutoBox" })
+SaveManager:SetIgnoreIndexes({ "MenuKeybind", "AutoBox", "BoxPriority" })
 ThemeManager:SetFolder("SignallingHub")
 SaveManager:SetFolder("SignallingHub/configs")
 SaveManager:BuildConfigSection(Tabs.Settings)
