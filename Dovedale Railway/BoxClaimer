@@ -1,0 +1,301 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TextChatService = game:GetService("TextChatService")
+local Workspace = game:GetService("Workspace")
+
+local Player = Players.LocalPlayer
+local BoxSystem = Workspace:WaitForChild("BoxSystem")
+local AllowNoChat = BoxSystem:WaitForChild("AllowNoChatSignalling")
+local ServerType = ReplicatedStorage:WaitForChild("ServerType")
+local PermissionChecker = require(ReplicatedStorage:WaitForChild("PermissionChecker"))
+local XP = Player:WaitForChild("leaderstats"):WaitForChild("XP")
+
+local StreamTimeout = 5
+local UnseatTimeout = 3
+local ClaimTimeout = 2
+local FireInterval = 0.2
+local RetryDelay = 1
+local ArrivalRadius = 6
+
+local Claimer = {}
+
+local Records = {}
+local Connections = {}
+local ChatAllowed = false
+local Active = false
+local Destroyed = false
+local Running = false
+local Scheduled = false
+local Dirty = false
+local Request
+
+local function InBox()
+	return Player:GetAttribute("Box") ~= nil
+end
+
+local function RefreshChat()
+	local Success, Result = pcall(TextChatService.CanUserChatAsync, TextChatService, Player.UserId)
+
+	ChatAllowed = Success and Result
+end
+
+local function IsVacant(Record)
+	return not Record.Host.Value
+		and not Record.Locked.Value
+		and not Record.Occupants:FindFirstChildOfClass("ObjectValue")
+end
+
+local function Scan()
+	local Bypass = PermissionChecker.isStaff(Player) or ServerType.Value ~= "StandardServer"
+
+	if not Bypass and not (AllowNoChat.Value or ChatAllowed) then
+		return 0, nil
+	end
+
+	local Eligible, Vacant, Pick = 0, 0, nil
+
+	for _, Record in Records do
+		if Bypass or XP.Value >= Record.MinXP.Value then
+			Eligible += 1
+
+			if IsVacant(Record) then
+				Vacant += 1
+
+				if math.random(Vacant) == 1 then
+					Pick = Record
+				end
+			end
+		end
+	end
+
+	return Eligible, Pick
+end
+
+local function Register(Model)
+	if Records[Model] or not Model:IsA("Model") or not Model:FindFirstChild("Zone") then
+		return
+	end
+
+	local Data = Model:FindFirstChild("Data")
+	local MinXP = Model:FindFirstChild("MinXP")
+	local TpOut = Model:FindFirstChild("TpOut")
+	local Host = Data and Data:FindFirstChild("BoxHost")
+	local Occupants = Data and Data:FindFirstChild("PlayersInBox")
+	local Locked = Data and Data:FindFirstChild("IsLocked")
+	local Prompt = TpOut and TpOut:FindFirstChildOfClass("ProximityPrompt")
+
+	if not (MinXP and Host and Occupants and Locked and Prompt) then
+		return
+	end
+
+	Records[Model] = {
+		TpOut = TpOut,
+		Prompt = Prompt,
+		MinXP = MinXP,
+		Host = Host,
+		Occupants = Occupants,
+		Locked = Locked,
+		Connections = {
+			Host.Changed:Connect(Request),
+			Locked.Changed:Connect(Request),
+			MinXP.Changed:Connect(Request),
+			Occupants.ChildRemoved:Connect(Request),
+		},
+	}
+
+	Request()
+end
+
+local function Unregister(Model)
+	local Record = Records[Model]
+
+	if not Record then
+		return
+	end
+
+	Records[Model] = nil
+
+	for _, Connection in Record.Connections do
+		Connection:Disconnect()
+	end
+end
+
+local function Clear()
+	for _, Connection in Connections do
+		Connection:Disconnect()
+	end
+
+	table.clear(Connections)
+
+	for Model in Records do
+		Unregister(Model)
+	end
+end
+
+local function Unseat(Humanoid)
+	local Deadline = os.clock() + UnseatTimeout
+
+	while Active and Humanoid.SeatPart and Humanoid.Health > 0 and os.clock() < Deadline do
+		Humanoid.Sit = false
+		task.wait()
+	end
+
+	return Humanoid.SeatPart == nil
+end
+
+local function Claim(Record)
+	local Character = Player.Character
+	local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+	local Root = Humanoid and Humanoid.RootPart
+
+	if not Root or Humanoid.Health <= 0 or not Unseat(Humanoid) or not Active then
+		return
+	end
+
+	local Target = Record.TpOut
+	local Distance = (Target.Position - Root.Position).Magnitude
+
+	if Distance > ArrivalRadius then
+		if Workspace.StreamingEnabled and Distance > Workspace.StreamingMinRadius then
+			pcall(Player.RequestStreamAroundAsync, Player, Target.Position, StreamTimeout)
+		end
+
+		if not Active
+			or Player.Character ~= Character
+			or Humanoid.Health <= 0
+			or not IsVacant(Record) then
+			return
+		end
+
+		Character:PivotTo(Target.CFrame)
+	end
+
+	local Deadline = os.clock() + ClaimTimeout
+
+	repeat
+		fireproximityprompt(Record.Prompt)
+		task.wait(FireInterval)
+	until not Active
+		or InBox()
+		or os.clock() >= Deadline
+		or Player.Character ~= Character
+		or not IsVacant(Record)
+end
+
+local function Release()
+	Claimer:Stop()
+
+	if Claimer.Stopped then
+		Claimer.Stopped()
+	end
+end
+
+local function Process()
+	if not Active then
+		return
+	end
+
+	if InBox() then
+		return Release()
+	end
+
+	local Eligible, Record = Scan()
+
+	if Eligible == 0 then
+		return Release()
+	end
+
+	if not Record then
+		return
+	end
+
+	Claim(Record)
+
+	if InBox() then
+		return Release()
+	end
+
+	task.delay(RetryDelay, Request)
+end
+
+local function Step()
+	if Running then
+		Dirty = true
+		return
+	end
+
+	Running = true
+
+	repeat
+		Dirty = false
+		pcall(Process)
+	until not Dirty
+
+	Running = false
+end
+
+Request = function()
+	if Scheduled or not Active then
+		return
+	end
+
+	Scheduled = true
+
+	task.defer(function()
+		Scheduled = false
+		Step()
+	end)
+end
+
+local function Attach()
+	Clear()
+
+	Connections = {
+		XP.Changed:Connect(Request),
+		AllowNoChat.Changed:Connect(Request),
+		ServerType.Changed:Connect(Request),
+		Player:GetAttributeChangedSignal("Box"):Connect(Request),
+		Player.CharacterAdded:Connect(Request),
+		BoxSystem.ChildAdded:Connect(Register),
+		BoxSystem.ChildRemoved:Connect(function(Model)
+			Unregister(Model)
+			Request()
+		end),
+	}
+
+	for _, Model in BoxSystem:GetChildren() do
+		Register(Model)
+	end
+end
+
+function Claimer:Start()
+	if Destroyed or Active then
+		return
+	end
+
+	Active = true
+
+	task.spawn(function()
+		RefreshChat()
+
+		if not Active then
+			return
+		end
+
+		Attach()
+		Step()
+	end)
+end
+
+function Claimer:Stop()
+	Active = false
+	Clear()
+end
+
+function Claimer:Destroy()
+	Destroyed = true
+	self:Stop()
+	self.Stopped = nil
+end
+
+return Claimer
