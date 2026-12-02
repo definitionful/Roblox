@@ -14,35 +14,27 @@ local SaveManager = loadstring(game:HttpGet(LinoriaRepository .. "addons/SaveMan
 
 local Loaded, Claimer = pcall(function()
 	local Module = loadstring(game:HttpGet(ModuleUrl))()
-
 	Module:Wait()
-
 	return Module
 end)
 
 local Selected = {}
 local LabelNames = {}
-
-local function Teardown()
-	if Loaded then
-		pcall(Claimer.Destroy, Claimer)
-	end
-
-	pcall(Library.Unload, Library)
-end
-
-Environment.SignallingHub = Teardown
+local UpdatingPriority = false
+local SyncingAutoBox = false
+local Unloading = false
 
 local function Collect()
 	table.clear(LabelNames)
 
-	local Values, Chosen = {}, {}
+	local Values = {}
+	local Chosen = {}
 
 	if not Loaded then
 		return Values, Chosen
 	end
 
-	for _, Box in Claimer:GetBoxes() do
+	for _, Box in ipairs(Claimer:GetBoxes()) do
 		local Label = ("%s (%s XP)"):format(Box.Name, tostring(Box.MinXP))
 
 		table.insert(Values, Label)
@@ -84,27 +76,47 @@ Group:AddDropdown("BoxPriority", {
 local AutoBox = Toggles.AutoBox
 local Priority = Options.BoxPriority
 
+local function SetAutoBox(Value)
+	if AutoBox.Value == Value then
+		return
+	end
+
+	SyncingAutoBox = true
+	AutoBox:SetValue(Value)
+	SyncingAutoBox = false
+end
+
+local function RefreshPriority()
+	if Unloading then
+		return
+	end
+
+	UpdatingPriority = true
+
+	local Values, Chosen = Collect()
+	Priority:SetValues(Values)
+	Priority:SetValue(Chosen)
+
+	UpdatingPriority = false
+end
+
 if Loaded then
 	Claimer:SetPriority(Selected)
 
 	Claimer.Stopped = function()
-		AutoBox:SetValue(false)
+		SetAutoBox(false)
 	end
 
-	Claimer.Changed = function()
-		local Values, Chosen = Collect()
-
-		Priority:SetValues(Values)
-		Priority:SetValue(Chosen)
-	end
+	Claimer.Changed = RefreshPriority
 end
 
 AutoBox:OnChanged(function()
-	if not Loaded then
-		if AutoBox.Value then
-			AutoBox:SetValue(false)
-		end
+	if SyncingAutoBox or Unloading then
+		return
+	end
 
+	if not Loaded then
+		SetAutoBox(false)
 		return
 	end
 
@@ -116,7 +128,11 @@ AutoBox:OnChanged(function()
 end)
 
 Priority:OnChanged(function()
-	for Label, Name in LabelNames do
+	if UpdatingPriority or Unloading then
+		return
+	end
+
+	for Label, Name in pairs(LabelNames) do
 		Selected[Name] = Priority.Value[Label] == true
 	end
 
@@ -139,9 +155,33 @@ Menu:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
 
 Library.ToggleKeybind = Options.MenuKeybind
 
-Library:OnUnload(function()
+local function Teardown()
+	if Unloading then
+		return
+	end
+
+	Unloading = true
+
 	if Loaded then
-		Claimer:Destroy()
+		Claimer.Changed = nil
+		Claimer.Stopped = nil
+		pcall(Claimer.Destroy, Claimer)
+	end
+
+	pcall(Library.Unload, Library)
+end
+
+Environment.SignallingHub = Teardown
+
+Library:OnUnload(function()
+	if not Unloading then
+		Unloading = true
+	end
+
+	if Loaded then
+		Claimer.Changed = nil
+		Claimer.Stopped = nil
+		pcall(Claimer.Destroy, Claimer)
 	end
 
 	if Environment.SignallingHub == Teardown then
